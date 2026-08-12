@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1"
+    />
+    <title>Claude Control</title>
+    <meta name="theme-color" content="#0f1113" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Claude" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <link rel="icon" href="/icon-192.png" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <!-- Token gate. Shown until a token is stored in localStorage. -->
+    <section id="gate" class="gate" hidden>
+      <div class="gate-card">
+        <h1>Claude Control</h1>
+        <p class="muted">
+          Paste the token from <code>.env</code> on your Mac (<code>AUTH_TOKEN</code>).
+          It is stored on this device only.
+        </p>
+        <input
+          id="token-input"
+          type="password"
+          inputmode="text"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          placeholder="AUTH_TOKEN"
+        />
+        <button id="token-save" class="btn btn-primary btn-block">Connect</button>
+        <p id="gate-error" class="gate-error" hidden></p>
+      </div>
+    </section>
+
+    <div id="app" hidden>
+      <header class="topbar">
+        <div class="topbar-row">
+          <h1 class="brand">Claude Control</h1>
+          <div class="topbar-actions">
+            <span id="conn" class="conn" data-state="connecting" title="Connection">
+              <span class="conn-dot"></span>
+              <span id="conn-label" class="conn-label">…</span>
+            </span>
+            <button id="signout" class="btn btn-icon" title="Forget token">⏏</button>
+          </div>
+        </div>
+        <button id="account-chip" class="account-chip">
+          <span class="account-chip-label">Account</span>
+          <span id="account-chip-value" class="account-chip-value">—</span>
+          <span class="account-chip-caret">▾</span>
+        </button>
+      </header>
+
+      <main>
+        <div id="warnings" class="warnings" hidden></div>
+
+        <!-- Sessions that are blocked on the user. -->
+        <section id="attention-section" hidden>
+          <h2 class="section-title section-title-alert">
+            <span class="pulse-dot"></span> Needs you
+            <span id="attention-count" class="count"></span>
+          </h2>
+          <div id="attention-list" class="stack"></div>
+        </section>
+
+        <section>
+          <h2 class="section-title">
+            Sessions <span id="session-count" class="count"></span>
+            <button id="new-session-btn" class="btn btn-small btn-ghost">+ New</button>
+          </h2>
+          <div id="session-list" class="stack"></div>
+          <p id="sessions-empty" class="empty" hidden>
+            No Claude sessions running. Start one with <code>cc</code> in a project directory.
+          </p>
+        </section>
+
+        <section id="accounts-section" class="collapsed">
+          <h2 class="section-title">
+            Accounts <span id="accounts-count" class="count"></span>
+            <button id="accounts-refresh" class="btn btn-small btn-ghost">Refresh</button>
+          </h2>
+          <div id="accounts-list" class="stack"></div>
+          <p class="footnote">
+            Switching changes the account for <strong>new</strong> sessions. Running sessions keep
+            the credentials they started with.
+          </p>
+        </section>
+      </main>
+    </div>
+
+    <!-- New-session sheet -->
+    <div id="sheet" class="sheet" hidden>
+      <div class="sheet-backdrop" data-close-sheet></div>
+      <div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+        <div class="sheet-head">
+          <h2 id="sheet-title">New session</h2>
+          <button class="btn btn-icon" data-close-sheet aria-label="Close">✕</button>
+        </div>
+        <div class="sheet-body">
+          <label class="field-label" for="new-dir">Directory</label>
+          <select id="new-dir" class="select"></select>
+          <label class="field-label" for="new-prompt">Opening prompt (optional)</label>
+          <textarea
+            id="new-prompt"
+            class="textarea"
+            rows="3"
+            placeholder="Sent once the session is ready"
+          ></textarea>
+          <button id="new-start" class="btn btn-primary btn-block">Start session</button>
+          <p id="new-status" class="sheet-status" hidden></p>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" hidden></div>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

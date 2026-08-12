@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+#
+# cc — start Claude Code inside the shared `claude` tmux session.
+#
+# Why: Claude Code records its tmux pane in ~/.claude/sessions/<pid>.json, and
+# that pane is the only way claude-phone-control can deliver keystrokes — which
+# is what makes one-tap Allow/Deny work from the phone. Sessions started as a
+# bare `claude` still show up on the dashboard, but read-only.
+#
+# Usage:
+#   cc                      # start in the current directory
+#   cc --resume             # any claude flags are passed straight through
+#   cc -- -p "quick query"  # everything after -- also goes to claude
+#
+# Install: add ~/Developer/claude-phone-control/bin to PATH, or symlink into
+# ~/.local/bin. Plain `claude` keeps working untouched.
+
+set -euo pipefail
+
+SESSION="${TMUX_SESSION:-claude}"
+TMUX_BIN="${TMUX_BIN:-tmux}"
+
+if ! command -v "$TMUX_BIN" >/dev/null 2>&1; then
+  echo "cc: tmux not found — falling back to a plain claude session." >&2
+  exec claude "$@"
+fi
+
+# Drop a leading `--` so `cc -- --resume` behaves like `cc --resume`.
+if [[ ${1:-} == "--" ]]; then shift; fi
+
+# Build the command the new window will run. printf %q quotes each argument so
+# paths and prompts containing spaces survive tmux's shell invocation.
+cmd="claude"
+for arg in "$@"; do
+  cmd+=" $(printf '%q' "$arg")"
+done
+
+"$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null || \
+  "$TMUX_BIN" new-session -d -s "$SESSION"
+
+window_name="$(basename "$PWD" | tr -c '[:alnum:]._-' '-' | cut -c1-40)"
+
+window_id="$("$TMUX_BIN" new-window \
+  -t "$SESSION" \
+  -c "$PWD" \
+  -n "$window_name" \
+  -P -F '#{window_id}' \
+  "$cmd")"
+
+if [[ -n ${TMUX:-} ]]; then
+  # Already inside tmux — just move to the new window.
+  exec "$TMUX_BIN" select-window -t "$window_id"
+else
+  exec "$TMUX_BIN" attach-session -t "$SESSION" \; select-window -t "$window_id"
+fi
