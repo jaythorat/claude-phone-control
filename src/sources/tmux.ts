@@ -1,5 +1,6 @@
 import { config } from '../config.js';
 import { run, runOrThrow } from '../exec.js';
+import { sessionTarget, windowTarget } from '../tmuxTarget.js';
 
 const TMUX = process.env.TMUX_BIN?.trim() || 'tmux';
 
@@ -110,9 +111,23 @@ export async function sendKey(target: string, key: string): Promise<void> {
 
 /** Ensure the container tmux session exists (detached if we have to create it). */
 export async function ensureSession(): Promise<void> {
-  const has = await run(TMUX, ['has-session', '-t', config.tmuxSession], { timeoutMs: 3000 });
+  const has = await run(TMUX, ['has-session', '-t', sessionTarget(config.tmuxSession)], {
+    timeoutMs: 3000,
+  });
   if (has.code === 0) return;
-  await runOrThrow(TMUX, ['new-session', '-d', '-s', config.tmuxSession], { timeoutMs: 5000 });
+  const created = await run(TMUX, ['new-session', '-d', '-s', config.tmuxSession], {
+    timeoutMs: 5000,
+  });
+  if (created.code === 0) return;
+  // Lost a race with `cc` (or another request): fine, as long as it exists now.
+  const again = await run(TMUX, ['has-session', '-t', sessionTarget(config.tmuxSession)], {
+    timeoutMs: 3000,
+  });
+  if (again.code !== 0) {
+    throw new Error(
+      `Could not create tmux session ${config.tmuxSession}: ${created.stderr.trim() || `exit ${created.code}`}`,
+    );
+  }
 }
 
 /**
@@ -132,7 +147,7 @@ export async function newClaudeWindow(cwd: string, windowName: string): Promise<
       'new-window',
       '-d',
       '-t',
-      config.tmuxSession,
+      windowTarget(config.tmuxSession),
       '-c',
       cwd,
       '-n',

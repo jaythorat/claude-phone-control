@@ -6,10 +6,11 @@ import { extname, join, normalize } from 'node:path';
 
 import { WebSocketServer, type WebSocket } from 'ws';
 
-import { config } from './config.js';
-import { run } from './exec.js';
+import { resolveBindAddr } from './bind.js';
+import { config, envSetup } from './config.js';
 import { Poller } from './poller.js';
 import { HttpError, matchRoute } from './routes.js';
+import { selfSetup } from './setup.js';
 import { cswapAvailable } from './sources/cswap.js';
 import { tmuxAvailable } from './sources/tmux.js';
 
@@ -103,39 +104,29 @@ async function serveStatic(res: ServerResponse, pathname: string): Promise<void>
   }
 }
 
-/**
- * Resolve BIND_ADDR. `tailscale` (or `auto`) asks the CLI for the machine's
- * current tailnet address, so the config survives that address changing.
- *
- * If the tailnet is unavailable we refuse to start rather than falling back to
- * a wider interface: this server can approve tool calls, so an unintended
- * 0.0.0.0 bind is the one outcome worth failing loudly over.
- */
-async function resolveBindAddr(): Promise<string> {
-  const requested = config.bindAddr;
-  if (requested !== 'tailscale' && requested !== 'auto') return requested;
-
-  const result = await run('tailscale', ['ip', '-4'], { timeoutMs: 5000 });
-  const addr = result.stdout.trim().split('\n')[0]?.trim();
-  if (result.code !== 0 || !addr) {
-    throw new Error(
-      'BIND_ADDR is "tailscale" but the tailnet address could not be determined ' +
-        '(is Tailscale running? try `tailscale status`).\n' +
-        'Refusing to start rather than binding to a wider interface. Set BIND_ADDR ' +
-        'to 127.0.0.1 in .env for local-only testing.',
-    );
-  }
-  return addr;
-}
-
 async function main(): Promise<void> {
+  if (envSetup.created) console.log('[setup] Created .env with a freshly generated AUTH_TOKEN.');
+  else if (envSetup.tokenGenerated) console.log('[setup] Filled in a missing AUTH_TOKEN in .env.');
+
   if (!config.authToken || config.authToken.length < 16) {
     console.error(
-      'AUTH_TOKEN is missing or too short. Generate one with:\n' +
-        '  openssl rand -hex 32\n' +
-        'then put it in .env (see .env.example).',
+      'AUTH_TOKEN in .env is too short to be safe (this endpoint can approve tool calls).\n' +
+        'Clear the line and restart to have one generated, or set it yourself:\n' +
+        '  openssl rand -hex 32',
     );
     process.exit(1);
+  }
+
+  // Keep `cc`, `cpc` and the LaunchAgent wired up on every start, so a fresh
+  // clone or a moved checkout needs no install step. Never fatal.
+  if (config.autoSetup) {
+    try {
+      const setup = await selfSetup();
+      for (const change of setup.changes) console.log(`[setup] ${change}`);
+      for (const warning of setup.warnings) console.warn(`[setup] ${warning}`);
+    } catch (error) {
+      console.warn(`[setup] skipped: ${(error as Error).message}`);
+    }
   }
 
   const [hasTmux, hasCswap] = await Promise.all([tmuxAvailable(), cswapAvailable()]);
@@ -210,7 +201,12 @@ async function main(): Promise<void> {
 
   poller.start();
 
-  const bindAddr = await resolveBindAddr();
+  const bindAddr = await resolveBindAddr(config.bindWaitMs, () => {
+    console.log(
+      `[bind] Waiting up to ${Math.round(config.bindWaitMs / 1000)}s for the tailnet address ` +
+        '(normal right after login, while Tailscale connects)…',
+    );
+  });
 
   // Without this, a listen failure surfaces as an unhandled 'error' event and a
   // raw Node stack trace. The common cases have specific, actionable causes.

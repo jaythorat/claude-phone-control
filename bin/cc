@@ -12,18 +12,41 @@
 #   cc --resume             # any claude flags are passed straight through
 #   cc -- -p "quick query"  # everything after -- also goes to claude
 #
-# Install: add ~/Developer/claude-phone-control/bin to PATH, or symlink into
+# Installed by `cpc setup` (or by the server on first start) as a symlink in
 # ~/.local/bin. Plain `claude` keeps working untouched.
 
-set -euo pipefail
+set -uo pipefail
 
-SESSION="${TMUX_SESSION:-claude}"
+# Resolve through the ~/.local/bin symlink to find the checkout.
+src="${BASH_SOURCE[0]}"
+while [[ -L $src ]]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ $src == /* ]] || src="$dir/$src"
+done
+ROOT="$(cd -P "$(dirname "$src")/.." && pwd)"
+
 TMUX_BIN="${TMUX_BIN:-tmux}"
 
 if ! command -v "$TMUX_BIN" >/dev/null 2>&1; then
   echo "cc: tmux not found — falling back to a plain claude session." >&2
   exec claude "$@"
 fi
+
+# A bare tmux target like "claude" is ambiguous three ways: it prefix-matches
+# other session names, it fnmatch-matches them, and if it resolves to no session
+# at all tmux reads it as a window in the *current* session — where a numeric
+# value means a window index, which is how you get "create window failed:
+# index 1 in use" instead of a new window. So: validate the name, and address
+# the session as "=name" (exact match only) with a trailing colon for the
+# window target, which tmux can read only one way.
+SESSION="${TMUX_SESSION:-claude}"
+if ! [[ $SESSION =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]]; then
+  echo "cc: TMUX_SESSION=$(printf '%q' "$SESSION") is not a usable session name; using 'claude'." >&2
+  SESSION="claude"
+fi
+SESSION_TARGET="=${SESSION}"
+WINDOW_TARGET="=${SESSION}:"
 
 # Drop a leading `--` so `cc -- --resume` behaves like `cc --resume`.
 if [[ ${1:-} == "--" ]]; then shift; fi
@@ -35,21 +58,45 @@ for arg in "$@"; do
   cmd+=" $(printf '%q' "$arg")"
 done
 
-"$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null || \
-  "$TMUX_BIN" new-session -d -s "$SESSION"
+# Race-safe: two shells starting `cc` at once both see no session, and the
+# loser's new-session fails with "duplicate session" — which is fine, the
+# session it wanted now exists.
+if ! "$TMUX_BIN" has-session -t "$SESSION_TARGET" 2>/dev/null; then
+  if ! "$TMUX_BIN" new-session -d -s "$SESSION" 2>/dev/null; then
+    if ! "$TMUX_BIN" has-session -t "$SESSION_TARGET" 2>/dev/null; then
+      echo "cc: could not create the '$SESSION' tmux session — starting claude directly." >&2
+      exec claude "$@"
+    fi
+  fi
+fi
 
-window_name="$(basename "$PWD" | tr -c '[:alnum:]._-' '-' | cut -c1-40)"
+# tr would turn basename's trailing newline into a stray character, so strip it.
+window_name="$(basename "$PWD" | tr -d '\n' | tr -c '[:alnum:]._-' '-' | cut -c1-40)"
+[[ -n $window_name ]] || window_name="claude"
 
-window_id="$("$TMUX_BIN" new-window \
-  -t "$SESSION" \
-  -c "$PWD" \
-  -n "$window_name" \
-  -P -F '#{window_id}' \
-  "$cmd")"
+# No -a/-b here on purpose: those shuffle window indexes, and the dashboard
+# holds tmux targets for sessions that are already running. Plain new-window
+# takes the next free index and leaves everything else where it is.
+if ! window_id="$("$TMUX_BIN" new-window \
+    -t "$WINDOW_TARGET" \
+    -c "$PWD" \
+    -n "$window_name" \
+    -P -F '#{window_id}' \
+    "$cmd" 2>&1)"; then
+  echo "cc: tmux could not open a window: $window_id" >&2
+  echo "cc: starting claude directly — the dashboard will show it read-only." >&2
+  exec claude "$@"
+fi
+
+# Keep the background service and the ~/.local/bin links current. Cheap,
+# silent, and means `cc` is the only command anyone has to remember.
+if [[ -x "$ROOT/bin/claude-phone-control" ]]; then
+  "$ROOT/bin/claude-phone-control" ensure >/dev/null 2>&1 &
+fi
 
 if [[ -n ${TMUX:-} ]]; then
   # Already inside tmux — just move to the new window.
   exec "$TMUX_BIN" select-window -t "$window_id"
 else
-  exec "$TMUX_BIN" attach-session -t "$SESSION" \; select-window -t "$window_id"
+  exec "$TMUX_BIN" attach-session -t "$SESSION_TARGET" \; select-window -t "$window_id"
 fi

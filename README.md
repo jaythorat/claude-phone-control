@@ -31,13 +31,13 @@ iPhone Safari (add to home screen)
 │  ├ claude agents --json          ├ tmux send-keys  (prompts) │
 │  ├ ~/.claude/sessions/<pid>.json ├ tmux send-keys  (1/2/Esc) │
 │  ├ tmux capture-pane             ├ cswap switch N --json     │
-│  └ cswap list --json (60s cache) └ tmux new-window -d claude │
+│  └ cswap list --json (60s cache) └ tmux new-window =claude:  │
 │                                                              │
 │  WebSocket push on change  +  serves the PWA                 │
 └──────────────────────────────────────────────────────────────┘
 ```
 
-Three deliberate design choices:
+Four deliberate design choices:
 
 **No hooks, no `settings.json` changes.** Polling `claude agents --json` covers everything, so
 this project stays self-contained and never touches your existing hooks.
@@ -46,6 +46,13 @@ this project stays self-contained and never touches your existing hooks.
 transcripts contain *no* pending-approval marker — a tool blocked on a prompt simply hasn't been
 written yet, and `tool_use`/`tool_result` stay perfectly paired. The per-PID file has what's
 needed: `status` (`busy` / `idle` / `waiting` / `shell`), `waitingFor`, and the tmux pane.
+
+**tmux targets are always exact and session-scoped** (`=claude:`, never `claude`). tmux resolves a
+session name by exact match, then prefix, then fnmatch — and if nothing matches it re-reads the
+string as a *window* in the current session, where a numeric value means a window index. A bare
+target therefore has two failure modes: windows landing in some other session whose name merely
+starts the same way, and `create window failed: index 1 in use` instead of a new window. Both
+`bin/cc` and the server use `=name` / `=name:`, and refuse a session name that isn't addressable.
 
 **tmux is the injection mechanism.** Claude Code's per-session Unix socket cannot answer a
 permission prompt — the docs are explicit that a message from elsewhere "never counts as your
@@ -59,48 +66,66 @@ Requires: Node 20+, tmux, Tailscale, and cswap on `PATH`.
 ```bash
 git clone https://github.com/jaythorat/claude-phone-control.git
 cd claude-phone-control
-npm install
-
-cp .env.example .env
-openssl rand -hex 32        # paste the output into AUTH_TOKEN in .env
-chmod 600 .env
+./bin/claude-phone-control setup
 ```
 
-`.env` is gitignored and never committed — `.env.example` documents every variable, so start from
-that. `AUTH_TOKEN` is the only one you must fill in; the server refuses to start without a long
-one, since this endpoint can approve tool calls.
+That one command is the whole install. It:
 
-`.env` defaults to `BIND_ADDR=tailscale`, which resolves your tailnet address at startup. If
-Tailscale is down it **refuses to start** rather than binding somewhere wider — this server can
-approve tool calls, so that's the one failure worth being loud about. Use `BIND_ADDR=127.0.0.1`
-for local testing.
+- installs dependencies;
+- creates `.env` from `.env.example` with a freshly generated `AUTH_TOKEN`, mode `600`;
+- links `cc` and `cpc` into `~/.local/bin` (and adds that to your shell profile if it isn't on
+  `PATH`);
+- installs a **LaunchAgent so the server starts at login** and is restarted if it ever dies;
+- prints the dashboard URL and the one-tap token link for your phone.
 
-Start it:
+It is idempotent — safe to re-run — and the server repeats the housekeeping part on every start,
+so a moved checkout or a wiped `~/.local/bin` repairs itself. Set `AUTO_SETUP=0` in `.env` to
+manage the links and the agent yourself.
+
+`.env` is gitignored and never committed; `.env.example` documents every variable. An existing
+`AUTH_TOKEN` is never rewritten, so the token your phone already has keeps working.
+
+`.env` defaults to `BIND_ADDR=tailscale`, which resolves your tailnet address at startup. At login
+the server usually beats Tailscale to it, so it waits up to `BIND_WAIT_MS` (2 min) for the address
+to appear. If it never does it **refuses to start** rather than binding somewhere wider — this
+server can approve tool calls, so that's the one failure worth being loud about. Use
+`BIND_ADDR=127.0.0.1` for local testing.
+
+### Managing the service
 
 ```bash
-./bin/claude-phone-control      # or: npm start
+cpc status        # installed? running? which URL? who else holds the port?
+cpc logs -f       # ~/Library/Logs/claude-phone-control.log
+cpc restart       # after changing .env or pulling
+cpc stop          # until next login
+cpc takeover      # kill a hand-started server and let the service own the port
+cpc uninstall     # remove the LaunchAgent and the cc/cpc links (.env is kept)
 ```
+
+`cpc run` (or `npm start`) still runs it in the foreground when you want to watch it.
 
 ### On your phone
 
 1. Tailscale on, then open `http://<your-tailnet-ip>:7878`.
-2. Paste the token once — or skip the typing by opening
-   `http://<ip>:7878/#token=<token>` from your Mac. The hash is consumed and stripped
-   immediately; it never reaches the server.
+2. Paste the token once — or skip the typing with the `#token=` link `cpc url` prints. The hash
+   is consumed and stripped immediately; it never reaches the server.
 3. Share → **Add to Home Screen**.
 
 ### Make sessions controllable
 
-Start Claude with the `cc` wrapper so it runs inside tmux:
+Start Claude with the `cc` wrapper (installed by setup) so it runs inside tmux:
 
 ```bash
-ln -s "$PWD/bin/cc" ~/.local/bin/cc
 cc                  # instead of `claude`
 cc --resume         # flags pass straight through
 ```
 
 Plain `claude` still works and still appears on the dashboard — just flagged
 **read-only · not started with cc**, since without a tmux pane there's nowhere to send keys.
+
+`cc` also nudges the service back up if it isn't running, so in practice it's the only command to
+remember. When tmux can't be used at all it falls back to a plain `claude` rather than leaving you
+without a session.
 
 ## API
 
@@ -188,12 +213,13 @@ Approving a tool call from a phone deserves guardrails, so:
 ## Tests
 
 ```bash
-npm test        # dialog parser, incl. a verbatim Claude Code 2.1.228 capture
+npm test        # dialog parser, tmux targeting, LaunchAgent plist
 npm run typecheck
 ```
 
 `test/dialog.test.ts` holds a real captured permission dialog. If a Claude Code update changes the
-TUI layout, that test is what should fail first.
+TUI layout, that test is what should fail first. `test/setup.test.ts` pins the tmux target spelling
+and the plist, the two things that quietly stop working on someone else's machine.
 
 ## Known limits
 
@@ -208,3 +234,5 @@ TUI layout, that test is what should fail first.
   later is a small change in `poller.ts`.
 - **A session that exits takes its tmux window with it**, so it vanishes from the dashboard rather
   than showing as crashed.
+- **Start-at-login is macOS-only** — it is a launchd LaunchAgent. On Linux the equivalent is a
+  systemd user unit running `bin/claude-phone-control run`; nothing else changes.

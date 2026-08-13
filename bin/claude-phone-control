@@ -1,41 +1,95 @@
 #!/usr/bin/env bash
 #
-# Start the claude-phone-control server.
+# claude-phone-control — launcher and setup CLI (also installed as `cpc`).
 #
-# Re-reads BIND_ADDR from .env; if it does not match the machine's current
-# Tailscale address (which changes if the tailnet is reset), the bind would fail
-# with EADDRNOTAVAIL, so we check first and say so plainly.
+#   claude-phone-control            # run the server in the foreground
+#   claude-phone-control setup      # links, .env, start-at-login
+#   claude-phone-control status | start | stop | restart | logs | url
+#
+# There is nothing to do by hand: `setup` (and the server itself, on every
+# start) creates .env with a token, links cc/cpc into ~/.local/bin, and installs
+# the LaunchAgent that brings the server up at login.
 
-set -euo pipefail
+set -uo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Resolve through the ~/.local/bin symlink to find the checkout.
+src="${BASH_SOURCE[0]}"
+while [[ -L $src ]]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ $src == /* ]] || src="$dir/$src"
+done
+ROOT="$(cd -P "$(dirname "$src")/.." && pwd)"
 cd "$ROOT"
 
-if [[ ! -f .env ]]; then
-  echo "No .env found. Copy .env.example to .env and set AUTH_TOKEN." >&2
-  echo "  cp .env.example .env" >&2
-  echo "  openssl rand -hex 32   # put this in AUTH_TOKEN" >&2
+LABEL="com.github.jaythorat.claude-phone-control"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+
+# launchd hands us a bare PATH, and this project shells out to node, tmux,
+# claude, cswap and tailscale. The plist starts us from a login shell for that
+# reason; this is a belt-and-braces top-up for the common install locations.
+for dir in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+  case ":$PATH:" in *":$dir:"*) ;; *) PATH="$dir:$PATH" ;; esac
+done
+export PATH
+
+find_node() {
+  if command -v node >/dev/null 2>&1; then command -v node; return 0; fi
+  # nvm installs are invisible to a non-login shell; take the newest we find.
+  local candidate
+  candidate="$(ls -d "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -1)"
+  [[ -n $candidate ]] && { echo "$candidate"; return 0; }
+  for candidate in /opt/homebrew/bin/node /usr/local/bin/node; do
+    [[ -x $candidate ]] && { echo "$candidate"; return 0; }
+  done
+  return 1
+}
+
+NODE="$(find_node)" || {
+  echo "claude-phone-control: node not found on PATH (Node 20+ required)." >&2
   exit 1
-fi
+}
+export PATH="$(dirname "$NODE"):$PATH"
 
-bind_addr="$(grep -E '^BIND_ADDR=' .env | tail -1 | cut -d= -f2- | tr -d ' ')"
-port="$(grep -E '^PORT=' .env | tail -1 | cut -d= -f2- | tr -d ' ')"
-port="${port:-7878}"
-
-if [[ -n "$bind_addr" && "$bind_addr" != "127.0.0.1" && "$bind_addr" != "0.0.0.0" ]]; then
-  if command -v tailscale >/dev/null 2>&1; then
-    current="$(tailscale ip -4 2>/dev/null | head -1 || true)"
-    if [[ -n "$current" && "$current" != "$bind_addr" ]]; then
-      echo "warning: BIND_ADDR is $bind_addr but tailscale reports $current." >&2
-      echo "         Update BIND_ADDR in .env, or the bind will fail." >&2
-    fi
-  fi
-fi
-
-if [[ ! -d node_modules ]]; then
+if [[ ! -d node_modules/tsx ]]; then
   echo "Installing dependencies…"
-  npm install --silent
+  npm install --silent || {
+    echo "npm install failed — fix that and re-run." >&2
+    exit 1
+  }
 fi
 
-echo "Dashboard: http://${bind_addr:-127.0.0.1}:${port}"
-exec npx tsx src/index.ts
+# Run TypeScript through tsx's entry point directly: no npx registry lookup, so
+# this still works at login with no network.
+run_ts() {
+  local entry="$1"; shift
+  exec "$NODE" "$ROOT/node_modules/tsx/dist/cli.mjs" "$ROOT/src/$entry" "$@"
+}
+
+cmd="${1:-run}"
+
+case "$cmd" in
+  run|"")
+    exec "$NODE" "$ROOT/node_modules/tsx/dist/cli.mjs" "$ROOT/src/index.ts"
+    ;;
+
+  ensure)
+    # The cheap path `cc` takes on every start. If the agent is installed and
+    # either loaded or already answering on its port (someone is running the
+    # server by hand), there is nothing to do — exit before paying for node.
+    if [[ -f $PLIST ]]; then
+      if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+        exit 0
+      fi
+      port="$(grep -E '^PORT=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d ' ')"
+      if [[ -n ${port:-} ]] && lsof -nP -iTCP:"$port" -sTCP:LISTEN -t >/dev/null 2>&1; then
+        exit 0
+      fi
+    fi
+    run_ts cli.ts install
+    ;;
+
+  *)
+    run_ts cli.ts "$@"
+    ;;
+esac
